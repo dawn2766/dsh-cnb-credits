@@ -195,7 +195,7 @@ function admitted(request, response, connection) {
  * @param {{ base?: string }} config - plugin configuration.
  */
 export function apply(ctx, config) {
-  const defaultBase = isOrigin(config?.base) ? config.base : DEFAULT_BASE
+  const defaultBase = isOrigin(config?.base) ? config.base.replace(/\/+$/, '') : DEFAULT_BASE
   // Both stores read the seam on every call, so one that activates after apply()
   // becomes usable without a restart. `inject` below covers the normal case.
   const store = new AccountStore(ctx)

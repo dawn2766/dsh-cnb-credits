@@ -10,6 +10,8 @@
  * @module dsh-cnb-credits/quota
  */
 
+import { isValidOrg } from './accounts.mjs'
+
 /** Default CNB API origin. */
 export const CNB_API_BASE = 'https://api.cnb.cool'
 
@@ -100,7 +102,10 @@ async function requestJson(url, { token, timeoutMs, fetchImpl, notFound, label }
   }
   try {
     return await response.json()
-  } catch {
+  } catch (error) {
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      throw new QuotaError(`${label}: timeout`, { code: QUOTA_ERRORS.TIMEOUT, detail: transportDetail(error) })
+    }
     throw new QuotaError(`${label}: unparseable body`, { code: QUOTA_ERRORS.BAD_BODY })
   }
 }
@@ -317,8 +322,10 @@ export async function discoverOrgs({ token, base = CNB_API_BASE, timeoutMs = UPS
     if (entry === null || typeof entry !== 'object') continue
     const path = typeof entry.path === 'string' && entry.path.length > 0 ? entry.path
       : typeof entry.name === 'string' ? entry.name : ''
-    if (path.length === 0 || seen.has(path)) continue
-    seen.add(path)
+    if (!isValidOrg(path)) continue
+    const key = path.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
     groups.push({ name: typeof entry.name === 'string' ? entry.name : path, path })
   }
   return groups.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))

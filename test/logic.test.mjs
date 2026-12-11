@@ -252,7 +252,7 @@ test('validateAccount lets an edit keep the stored token', () => {
 
 test('sameOrg compares organization slugs without regard to case', () => {
   assert.equal(sameOrg('ExampleOrg', 'ExampleOrg'), true)
-  assert.equal(sameOrg('ExampleOrg', 'ExampleOrg'), true)
+  assert.equal(sameOrg('ExampleOrg', 'exampleorg'), true)
   assert.equal(sameOrg('ExampleOrg', 'SecondOrg'), false)
   assert.equal(sameOrg('', ''), false)
   assert.equal(sameOrg(undefined, 'x'), false)
@@ -264,7 +264,8 @@ test('discoverOrgs reads the orgs a token can see', async () => {
     return new Response(JSON.stringify([
       { name: 'Zeta', path: 'Zeta' },
       { name: 'ExampleOrg', path: 'ExampleOrg' },
-      { name: 'ExampleOrg', path: 'ExampleOrg' },
+      { name: 'exampleorg', path: 'exampleorg' },
+      { name: 'Nested', path: 'ExampleOrg/sub' },
       null,
     ]), { status: 200 })
   }

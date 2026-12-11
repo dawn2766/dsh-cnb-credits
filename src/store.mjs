@@ -14,6 +14,7 @@
  */
 
 import { publicAccount, readAccountList } from './accounts.mjs'
+import { isOrigin } from './origins.mjs'
 import { credentialsOf, noCredentials, recordKeyFor } from './seam.mjs'
 
 /** Record id holding the account document. */
@@ -35,7 +36,7 @@ export function readDocument(record) {
   const payload = record.payload
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return empty
   return {
-    base: typeof payload.base === 'string' ? payload.base : '',
+    base: isOrigin(payload.base) ? payload.base.replace(/\/+$/, '') : '',
     accounts: readAccountList(payload.accounts),
   }
 }

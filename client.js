@@ -358,7 +358,6 @@ window.__ModuleLoader__.load({
 }
 .cbcr-summaryEmpty { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
 .cbcr-summaryAsOf { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.cbcr-summaryHead .cbcr-summaryActions { margin-left: auto; }
 .cbcr-banner { display: flex; align-items: center; gap: 10px; color: var(--dsw-alias-state-error-primary); font-size: 13px; line-height: 20px; }
 .cbcr-cards { display: flex; flex-direction: column; gap: 8px; }
 .cbcr-card {
@@ -1519,12 +1518,13 @@ window.__ModuleLoader__.load({
       // swallow the only explanation the reader gets. Open it and put the cursor
       // where the answer goes; the disclosure itself stays, so this is not a
       // change of the default form but of the one case that needs the field.
-      const hidden = shown?.field === 'org' && !advanced
+      const orgError = shown?.field === 'org'
       React.useEffect(() => {
-        if (!hidden) return
-        setAdvanced(true)
-        orgRef.current?.focus?.()
-      }, [hidden])
+        if (orgError && !advanced) setAdvanced(true)
+      }, [orgError, advanced])
+      React.useEffect(() => {
+        if (orgError && advanced) orgRef.current?.focus?.()
+      }, [orgError, advanced])
 
       /** Name one field's refusal and move focus there. */
       const refuse = (field, message) => {
@@ -1724,7 +1724,11 @@ window.__ModuleLoader__.load({
             const targets = only === undefined ? accountsRef.current.map(entry => entry.org) : [only]
             setResults(current => {
               const next = { ...current }
-              for (const org of targets) next[org] = { ok: false, code, readAt: Date.now() }
+              for (const org of targets) {
+                if (only !== undefined || current[org]?.ok !== true) {
+                  next[org] = { ok: false, code, readAt: Date.now() }
+                }
+              }
               return next
             })
             // A page-wide failure gets the page-level line; a single-card retry
@@ -1818,6 +1822,8 @@ window.__ModuleLoader__.load({
        * @returns {Promise<boolean>} whether the write succeeded.
        */
       const writePool = async (input, inDialog = false) => {
+        poolGeneration.current += 1
+        setPoolReading(false)
         setSaving(true)
         setFormError(undefined)
         try {
@@ -1870,10 +1876,16 @@ window.__ModuleLoader__.load({
       }
 
       const save = async payload => {
+        generation.current += 1
+        setReading('')
         setSaving(true)
         setFormError(undefined)
-        const body = await callHost({ op: 'save', ...payload })
-        setSaving(false)
+        let body
+        try {
+          body = await callHost({ op: 'save', ...payload })
+        } finally {
+          setSaving(false)
+        }
         if (body.ok !== true) {
           // A token that reaches several organizations comes back with the list
           // instead of a verdict: ask which one rather than guessing.
@@ -1913,10 +1925,16 @@ window.__ModuleLoader__.load({
       }
 
       const remove = async account => {
+        generation.current += 1
+        setReading('')
         setSaving(true)
         setFormError(undefined)
-        const body = await callHost({ op: 'remove', org: account.org })
-        setSaving(false)
+        let body
+        try {
+          body = await callHost({ op: 'remove', org: account.org })
+        } finally {
+          setSaving(false)
+        }
         if (body.ok !== true) {
           setFormError({ code: body.code ?? body.error })
           return
@@ -2398,7 +2416,7 @@ window.__ModuleLoader__.load({
       }
       // An edit that keeps the key changes the origin only; without either change
       // there is nothing to save.
-      const changed = baseUrl !== (pool?.baseUrl ?? '') || key.length > 0
+      const changed = baseUrl.trim() !== (pool?.baseUrl ?? '') || key.trim().length > 0
       const submit = event => {
         event.preventDefault()
         if (baseUrl.trim().length === 0) {

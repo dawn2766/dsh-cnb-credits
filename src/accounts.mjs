@@ -16,6 +16,9 @@
 /** A CNB organization slug as it appears in an `org/repo` path. */
 const ORG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
+/** Whether a string is a valid CNB organization slug. */
+export const isValidOrg = value => typeof value === 'string' && ORG.test(value)
+
 /** A CNB personal access token as this plugin accepts it. */
 const TOKEN = /^[A-Za-z0-9_-]{8,512}$/
 

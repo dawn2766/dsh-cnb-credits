@@ -73,12 +73,17 @@ const zhSet = new Set(zh)
 const enSet = new Set(en)
 const missingInEn = zh.filter(key => !enSet.has(key))
 const missingInZh = en.filter(key => !zhSet.has(key))
-const duplicates = [...zhSet].filter(key => zh.filter(other => other === key).length > 1)
+const dupZh = [...zhSet].filter(key => zh.filter(other => other === key).length > 1)
+const dupEn = [...enSet].filter(key => en.filter(other => other === key).length > 1)
 
 let failed = false
-if (duplicates.length > 0) {
+if (dupZh.length > 0) {
   failed = true
-  console.error(`duplicate zh keys: ${duplicates.join(', ')}`)
+  console.error(`duplicate zh keys: ${dupZh.join(', ')}`)
+}
+if (dupEn.length > 0) {
+  failed = true
+  console.error(`duplicate en keys: ${dupEn.join(', ')}`)
 }
 if (missingInEn.length > 0) {
   failed = true

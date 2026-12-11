@@ -720,7 +720,9 @@ test('a refresh that fails keeps the readings the page already had', async () =>
   press(button(summary, '刷新'))
   await new Promise(resolve => setImmediate(resolve))
   const after = await runtime.mount(section, injected)
-  assert.ok(cardOf(after, 'ExampleOrg'), 'a failed refresh wiped the account cards')
+  const card = cardOf(after, 'ExampleOrg')
+  assert.ok(card, 'a failed refresh wiped the account cards')
+  assert.match(textOf(card).join(' '), /7,166/, 'a failed refresh wiped the prior card readings')
   assert.match(textOf(after).join(' '), /无法连接本机服务/, textOf(after).join(' '))
 })
 

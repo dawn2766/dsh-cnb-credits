@@ -216,6 +216,29 @@ async function errorServer(handler) {
   return { server, base: `http://127.0.0.1:${server.address().port}` }
 }
 
+test('fetchPool distinguishes 503 pool-not-configured from generic 503 and 400 unknown-account', async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error: 'pool-not-configured' }), { status: 503 })
+    await assert.rejects(
+      fetchPool({ baseUrl: 'https://relay.example', key: 'abcdefgh' }),
+      error => error.code === POOL_ERRORS.NOT_CONFIGURED,
+    )
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error: 'registry-unavailable' }), { status: 503 })
+    await assert.rejects(
+      fetchPool({ baseUrl: 'https://relay.example', key: 'abcdefgh' }),
+      error => error.code === POOL_ERRORS.HTTP && error.detail?.status === 503,
+    )
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error: 'unknown-account' }), { status: 400 })
+    await assert.rejects(
+      fetchPool({ baseUrl: 'https://relay.example', key: 'abcdefgh' }),
+      error => error.code === POOL_ERRORS.UNKNOWN_ACCOUNT,
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('fetchPool cancels a rejected response body and preserves the stable error', async () => {
   let cancelled = 0
   const originalFetch = globalThis.fetch
