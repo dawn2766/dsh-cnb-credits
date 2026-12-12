@@ -49,7 +49,7 @@ export function readPool(record) {
   const payload = record.payload
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return empty()
   return {
-    baseUrl: isOrigin(payload.baseUrl) ? payload.baseUrl : '',
+    baseUrl: isOrigin(payload.baseUrl) ? payload.baseUrl.replace(/\/+$/, '') : '',
     key: typeof payload.key === 'string' ? payload.key.slice(0, KEY_MAX) : '',
   }
 }
@@ -145,17 +145,6 @@ export class PoolStore {
   constructor(ctx) {
     /** @type {import('@deepseek-ai/cordis').Context} */
     this.ctx = ctx
-    this.key = undefined
-  }
-
-  /**
-   * Resolve the branded record key once, from whichever seam is live.
-   * @returns {unknown} the key.
-   */
-  keyFor() {
-    if (this.key !== undefined) return this.key
-    this.key = recordKeyFor(credentialsOf(this.ctx), RECORD_ID)
-    return this.key
   }
 
   /**
@@ -165,7 +154,7 @@ export class PoolStore {
   async read() {
     const seam = credentialsOf(this.ctx)
     if (seam === undefined) throw noCredentials()
-    return readPool(await seam.readRecord(this.keyFor()))
+    return readPool(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
   }
 
   /**
@@ -184,7 +173,7 @@ export class PoolStore {
   async update(compute) {
     const seam = credentialsOf(this.ctx)
     if (seam === undefined) throw noCredentials()
-    const next = await seam.modifyRecord(this.keyFor(), async current => {
+    const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async current => {
       const document = compute(readPool(current))
       return { kind: 'grant', payload: { baseUrl: document.baseUrl, key: document.key } }
     })

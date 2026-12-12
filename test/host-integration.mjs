@@ -244,16 +244,15 @@ try {
   }
   const { context, services, warnings } = makeContext(credentials)
   services.webServer = makeWebServer()
-  // The route fails closed without the composition's Host/Origin fence, so the
-  // harness stands in for `connection.requestRejection`. This also makes the
-  // fence's absence testable: dropping the service must yield 503, not 200.
+  // The route declares `auth: 'required'` and falls back to `connection.admit`
+  // when called without a `peer`. Dropping the service must yield 503, not 200.
   services.connection = {
-    requestRejection(request) {
+    admit(request) {
       const host = String(request.headers?.host ?? '').replace(/:\d+$/, '')
       const origin = request.headers?.origin
-      if (host !== '127.0.0.1' && host !== 'localhost') return 403
-      if (origin !== undefined && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(String(origin))) return 403
-      return undefined
+      if (host !== '127.0.0.1' && host !== 'localhost') return { rejection: 403 }
+      if (origin !== undefined && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(String(origin))) return { rejection: 403 }
+      return { peer: { principal: { kind: 'owner' } } }
     },
   }
 
@@ -262,10 +261,11 @@ try {
 
   const route = services.webServer.routes.get('/__dsh-cnb-credits/api')
   if (route === undefined) throw new Error('the plugin registered no route')
+  if (route.auth !== 'required') throw new Error(`route registered with auth=${String(route.auth)}, not required`)
   /** @param {Record<string, unknown>} body - request body. */
-  const call = async body => {
+  const call = async (body, peer) => {
     const { request, response } = makeExchange(body)
-    await route.handler(request, response)
+    await route.handler(request, response, peer)
     return { status: response.status, body: JSON.parse(response.payload || '{}') }
   }
 
@@ -340,6 +340,16 @@ try {
         throw new Error(`route without the fence answered ${JSON.stringify(unguarded)}`)
       }
       step('without the Host/Origin fence the route fails closed', `${unguarded.status}/${unguarded.body.error}`)
+
+      const nonOwner = await call({ op: 'read' }, { principal: { kind: 'guest' } })
+      if (nonOwner.status !== 403 || nonOwner.body.error !== 'forbidden') {
+        throw new Error(`route admitted a non-owner peer: ${JSON.stringify(nonOwner)}`)
+      }
+      const ownerPeer = await call({ op: 'read' }, { principal: { kind: 'owner' } })
+      if (ownerPeer.status !== 200 || ownerPeer.body.ok !== true) {
+        throw new Error(`route refused an owner peer: ${JSON.stringify(ownerPeer)}`)
+      }
+      step('owner peer is admitted and non-owner peer is refused', 'owner=200, guest=403')
     } finally {
       services.connection = saved
     }
@@ -475,7 +485,7 @@ try {
     step('a single-account read returns one result and the whole list', single.body.results[0].org)
   }
 
-  // 12. The call-chain record: separate from the account document, encrypted the
+  // 13. The call-chain record: separate from the account document, encrypted the
   //     same way, and never exposing the system key to the page.
   const poolEmpty = await call({ op: 'pool', action: 'read' })
   if (poolEmpty.body.ok !== true) throw new Error(`pool read failed: ${JSON.stringify(poolEmpty.body)}`)

@@ -385,7 +385,7 @@ test('a rename drops the old organization\'s stale reading', async () => {
       // Deliberately answer with no result for Renamed: if the page reused the
       // old organization's reading, its numbers would still appear on the card.
       return { ok: true, readAt: Date.UTC(2026, 10, 29, 8, 0, 0), accounts: renamedAccounts,
-        results: [{ org: 'Renamed', ok: false, code: 'org-not-found' }] }
+        results: [{ org: 'Renamed', ok: false, code: 'not-found' }] }
     }
     return hostStub()(body)
   }

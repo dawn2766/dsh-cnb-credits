@@ -50,12 +50,17 @@ const defined = new Set(keysOf('zh'))
 /** Every literal `t(...)` call argument, including ternary arms inside it. */
 const used = new Set()
 for (const match of source.matchAll(/\bt\(/g)) {
-  const args = callArguments(match.index + match[0].length - 1)
-  // Direct form: t('key') — and t(key === 'x' ? 'a' : 'b'), where each arm is
-  // a key. Every quoted camelCase literal in the argument is a candidate; short
-  // structural words such as 'true' or 'danger' are filtered by shape below.
-  for (const literal of args.matchAll(/'([a-z][A-Za-z0-9_]*)'/g)) {
-    const candidate = literal[1]
+  const args = callArguments(match.index + match[0].length - 1).trim()
+  // Direct literal call: t('key') or t("key"). Record unconditionally so typos
+  // are reported in `missing` instead of silently ignored.
+  const direct = /^(['"])([^'"]+)\1$/.exec(args)
+  if (direct !== null) {
+    used.add(direct[2])
+    continue
+  }
+  // Dynamic form: t(key === 'x' ? 'a' : 'b'), where each arm is a key.
+  for (const literal of args.matchAll(/(['"])([a-z][A-Za-z0-9_]*)\1/g)) {
+    const candidate = literal[2]
     if (defined.has(candidate)) used.add(candidate)
   }
 }

@@ -8,10 +8,11 @@
  *   4. the quota and pool reads themselves, so no page ever holds a CNB token or
  *      the pool's system key.
  *
- * The route is a direct `webServer` registration, so the composition does not
- * fence it: every request is admitted through `connection.requestRejection`
- * first (Host/Origin fence plus browser-session authentication), exactly as the
- * Host's own routes are.
+ * The route registers with `auth: 'required'`, so `webServer` runs the
+ * Host/Origin fence and browser-session authentication before passing the
+ * admitted `peer` into the handler. The handler enforces `owner` privilege on
+ * that peer, and falls back to `connection.admit(request)` (failing closed with
+ * `503` when absent) if a caller invokes the handler without a peer.
  *
  * An account is a CNB organization. CNB meters the allowance per organization,
  * so the slug is the identity the page addresses accounts by. The pool is a
@@ -145,7 +146,7 @@ function respond(response, status, body) {
  * value captured at apply() time is therefore usually `undefined`, which left
  * the route with no admission at all.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
- * @returns {{ requestRejection?: (request: unknown) => unknown } | undefined} the service.
+ * @returns {{ admit?: (request: unknown) => { peer?: { principal?: { kind?: string } }, rejection?: number } | undefined } | undefined} the service.
  */
 function connectionOf(ctx) {
   try {
@@ -164,26 +165,39 @@ function connectionOf(ctx) {
  * result was a fully unauthenticated route answering cross-site requests.
  * @param {import('node:http').IncomingMessage} request - incoming request.
  * @param {import('node:http').ServerResponse} response - response to answer with on refusal.
+ * @param {{ principal?: { kind?: string } } | undefined} peer - admitted peer supplied by `webServer`.
  * @param {ReturnType<typeof connectionOf>} connection - the connection service, when present.
  * @returns {boolean} whether the request may proceed.
  */
-function admitted(request, response, connection) {
-  if (typeof connection?.requestRejection !== 'function') {
+function admitted(request, response, peer, connection) {
+  if (peer !== undefined && peer !== null) {
+    if (peer?.principal?.kind === 'owner') return true
+    respond(response, 403, { ok: false, error: 'forbidden' })
+    return false
+  }
+  if (typeof connection?.admit !== 'function') {
     // No fence available: refuse instead of guessing. The page retries once the
     // Host finished mounting its connection service.
     respond(response, 503, { ok: false, error: 'admission-unavailable' })
     return false
   }
-  let status
+  let outcome
   try {
-    status = connection.requestRejection(request)
+    outcome = connection.admit(request)
   } catch {
     // A composition that cannot answer for this request must not open the
     // route: fail closed rather than fall through to a weaker check.
-    status = 403
+    respond(response, 403, { ok: false, error: 'forbidden' })
+    return false
   }
-  if (typeof status === 'number') {
-    respond(response, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' })
+  if (typeof outcome?.rejection === 'number') {
+    const status = outcome.rejection
+    const error = status === 401 ? 'unauthorized' : status === 503 ? 'admission-unavailable' : 'forbidden'
+    respond(response, status, { ok: false, error })
+    return false
+  }
+  if (outcome?.peer?.principal?.kind !== 'owner') {
+    respond(response, 403, { ok: false, error: 'forbidden' })
     return false
   }
   return true
@@ -224,7 +238,7 @@ export function apply(ctx, config) {
     } catch (error) {
       const poolError = error instanceof PoolError ? error : undefined
       // The detail names a transport reason or a status, never the key.
-      if (poolError?.detail !== undefined) {
+      if (poolError?.detail !== undefined && Object.keys(poolError.detail).length > 0) {
         ctx.logger?.warn?.(`[dsh-cnb-credits] pool: ${poolError.code} ${JSON.stringify(poolError.detail)}`)
       }
       return {
@@ -247,32 +261,35 @@ export function apply(ctx, config) {
    */
   const pool = async input => {
     const action = typeof input?.action === 'string' ? input.action : 'read'
-    const document = await pools.read()
     if (action === 'read') {
-      return poolState(document)
+      return poolState(await pools.read())
     }
     if (action === 'save') {
       // The document is composed inside the write, not before it: blank means
       // "keep the stored key", and the stored key has to be read at the moment
       // of the write or a concurrent rotation would be reverted.
-      let refused
+      let currentDoc
       try {
-        const written = await pools.update(current => normalizePool(input, current))
-        return { ok: true, ...(await poolState(written)) }
+        const written = await pools.update(current => {
+          currentDoc = current
+          return normalizePool(input, current)
+        })
+        return poolState(written)
       } catch (error) {
         if (typeof error?.code === 'string' && error.code.startsWith('pool-')) {
-          refused = { ok: false, error: error.code, field: error.field, pool: PoolStore.publicState(document) }
+          const snapshot = currentDoc ?? await pools.read()
+          return { ok: false, error: error.code, field: error.field, pool: PoolStore.publicState(snapshot) }
         } else {
           throw error
         }
       }
-      return refused
     }
     if (action === 'forget') {
       const written = await pools.forget()
       return { ok: true, configured: false, pool: PoolStore.publicState(written) }
     }
     if (action === 'select' || action === 'order') {
+      const document = await pools.read()
       // Both edits need live coordinates; a pool that is not configured has
       // nothing to steer, and saying so is better than a generic failure.
       if (!isConfigured(document)) {
@@ -290,14 +307,17 @@ export function apply(ctx, config) {
           return { ok: false, error: 'pool-chain-required', field: 'chain' }
         }
         change.chain = input.chain.filter(item => typeof item === 'string')
+        if (change.chain.length === 0) {
+          return { ok: false, error: 'pool-chain-required', field: 'chain' }
+        }
       }
       try {
         const view = await updatePool(document, change)
         return { ok: true, pool: PoolStore.publicState(document), configured: true, view }
       } catch (error) {
         const poolError = error instanceof PoolError ? error : undefined
-        if (poolError?.detail !== undefined) {
-          ctx.logger?.warn?.(`[dsh-cnb-credits] pool ${action}: ${poolError.code}`)
+        if (poolError?.detail !== undefined && Object.keys(poolError.detail).length > 0) {
+          ctx.logger?.warn?.(`[dsh-cnb-credits] pool ${action}: ${poolError.code} ${JSON.stringify(poolError.detail)}`)
         }
         return {
           ok: false,
@@ -430,14 +450,9 @@ export function apply(ctx, config) {
     // actually replace — the one read above is only a fast answer, and two
     // concurrent adds must not both pass it.
     const refusalFor = current => {
-      const target = previous === undefined
-        ? current.accounts.find(entry => sameOrg(entry.org, org))
-        : current.accounts.find(entry => entry.org === previous)
       if (previous !== undefined) {
-        if (target === undefined || target.org !== previous) {
-          return { ok: false, error: 'stale-account' }
-        }
-        if (target.token !== existing?.token) {
+        const target = current.accounts.find(entry => entry.org === previous)
+        if (target === undefined || target.token !== existing?.token) {
           return { ok: false, error: 'stale-account' }
         }
       }
@@ -445,7 +460,7 @@ export function apply(ctx, config) {
       if (occupant !== undefined && occupant.org !== previous) {
         return { ok: false, error: 'duplicate-org', field: 'org' }
       }
-      if (previous === undefined && target === undefined && current.accounts.length >= MAX_ACCOUNTS) {
+      if (previous === undefined && current.accounts.length >= MAX_ACCOUNTS) {
         return { ok: false, error: 'too-many-accounts', limit: MAX_ACCOUNTS }
       }
       return undefined
@@ -484,17 +499,29 @@ export function apply(ctx, config) {
   const remove = async input => {
     const org = typeof input?.org === 'string' ? input.org.trim() : ''
     if (org.length === 0) return { ok: false, error: 'org-missing', field: 'org' }
-    const document = await store.read()
     // A removal that names nothing is not a no-op to celebrate: the page's list
     // is out of date, and saying so is what lets it refresh instead of
     // pretending the row is gone.
-    if (!document.accounts.some(account => sameOrg(account.org, org))) {
-      return { ok: false, error: 'account-not-found', ...AccountStore.publicState(document, defaultBase) }
+    let missing = false
+    let latest
+    const written = await store.update(current => {
+      latest = current
+      if (!current.accounts.some(account => sameOrg(account.org, org))) {
+        missing = true
+        return undefined
+      }
+      return {
+        ...current,
+        accounts: current.accounts.filter(account => !sameOrg(account.org, org)),
+      }
+    })
+    if (missing || written === undefined) {
+      return {
+        ok: false,
+        error: 'account-not-found',
+        ...AccountStore.publicState(latest ?? { base: '', accounts: [] }, defaultBase),
+      }
     }
-    const written = await store.update(current => ({
-      ...current,
-      accounts: current.accounts.filter(account => !sameOrg(account.org, org)),
-    }))
     return { ok: true, ...AccountStore.publicState(written, defaultBase) }
   }
 
@@ -507,10 +534,11 @@ export function apply(ctx, config) {
   /**
    * @param {import('node:http').IncomingMessage} request - incoming request.
    * @param {import('node:http').ServerResponse} response - response.
+   * @param {{ principal?: { kind?: string } } | undefined} [peer] - admitted peer.
    */
-  const handle = async (request, response) => {
+  const handle = async (request, response, peer) => {
     // Resolve the fence at request time, not at apply() time.
-    if (!admitted(request, response, connectionOf(ctx))) return
+    if (!admitted(request, response, peer, connectionOf(ctx))) return
     const method = request.method ?? 'GET'
     if (method !== 'GET' && method !== 'POST') {
       respond(response, 405, { ok: false, error: 'method-not-allowed' })
@@ -572,7 +600,7 @@ export function apply(ctx, config) {
 
   ctx.inject(['webServer'], webCtx => {
     webCtx.effect(
-      () => webCtx.webServer.register({ kind: 'exact', path: ROUTE, handler: handle }),
+      () => webCtx.webServer.register({ kind: 'exact', path: ROUTE, auth: 'required', handler: handle }),
       'dsh-cnb-credits: quota route',
     )
   })

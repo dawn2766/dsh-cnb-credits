@@ -31,7 +31,7 @@ window.__ModuleLoader__.load({
      * only fires when the Host itself has stopped answering. Without it a hung
      * read leaves Refresh disabled and the page stuck until a reload.
      */
-    const CALL_TIMEOUT_MS = 25_000
+    const CALL_TIMEOUT_MS = 60_000
     /** Settings section id; its nav row sits right after Account. */
     const SECTION_ID = 'dsh-cnb-credits'
     /** Organization grammar, mirroring the Host's admission rule. */
@@ -1164,6 +1164,7 @@ window.__ModuleLoader__.load({
         }),
         h('div', {
           className: 'cbcr-modal',
+          'data-window-drag-exclude': '',
           ref: dialogRef,
           tabIndex: -1,
           role: 'dialog',
@@ -1229,7 +1230,7 @@ window.__ModuleLoader__.load({
             failed || unreadable
               ? h('button', {
                   type: 'button', className: 'cbcr-btn cbcr-btnSm cbcr-btnGhost',
-                  disabled: busy, onClick: event => onRetry(account.org, event.currentTarget),
+                  disabled: busy, onClick: () => onRetry(account.org),
                 }, t('retry'))
               : null,
             h('button', {
@@ -2063,13 +2064,13 @@ window.__ModuleLoader__.load({
         surface?.kind === 'pool-edit'
           ? h(PoolForm, {
               key: 'pool-edit',
-              mode: pool?.hasKey === true ? 'edit' : 'add',
+              mode: pool?.configured === true ? 'edit' : 'import',
               pool,
               busy: saving,
               error: formError,
               onSubmit: async payload => {
                 const ok = await writePool({ action: 'save', ...payload }, true)
-                if (ok) close()
+                if (ok) setSurface(undefined)
               },
               onCancel: close,
               onDirty: () => { setFormError(undefined) },
@@ -2084,7 +2085,7 @@ window.__ModuleLoader__.load({
               error: formError,
               onConfirm: async () => {
                 const ok = await writePool({ action: 'forget' }, true)
-                if (ok) close()
+                if (ok) setSurface(undefined)
               },
               onClose: close,
               restoreTo: openerRef,
@@ -2112,7 +2113,7 @@ window.__ModuleLoader__.load({
     }
 
 
-    /** The grip a row is dragged by: six dots, read as a handle by its label. */
+    /** The grip a row is dragged by: nine dots, read as a handle by its label. */
     function GripIcon() {
       return h('svg', {
         viewBox: '0 0 10 16', width: 10, height: 16, fill: 'currentColor',
@@ -2303,17 +2304,17 @@ window.__ModuleLoader__.load({
         // retry button stays pressable, sending one read per click. This sits
         // before every failure and invitation state so it covers them all.
         body = h('p', { className: 'cbcr-poolStatus', role: 'status' }, t('poolReading'))
-      } else if (viewError !== undefined && !configured) {
-        // The read failed before it said whether a key exists. Claiming "nothing
-        // imported" here would be a guess dressed as a fact — and it would offer
-        // the import control to an operator who may already have one.
+      } else if (viewError !== undefined) {
+        // Whether or not a key is already configured, a failed read reports the
+        // cause and offers Retry alone (the head already offers 修改接入 when
+        // configured, and an unknown state must not advertise Import).
         body = div('cbcr-empty', null,
           div('cbcr-emptyTitle', null, t('poolReadFailed')),
           div('cbcr-emptyHint', null, errorText(t, { code: viewError })),
           div('cbcr-emptyAction', null,
             h('button', {
               type: 'button', className: 'cbcr-btn', disabled: busy,
-              onClick: event => onRetry(event.currentTarget),
+              onClick: () => onRetry(),
             }, t('retry')),
           ),
         )
@@ -2326,20 +2327,6 @@ window.__ModuleLoader__.load({
               type: 'button', className: 'cbcr-btn cbcr-btnPrimary',
               disabled: busy, onClick: event => onImport(event.currentTarget),
             }, t('poolImport')),
-          ),
-        )
-      } else if (viewError !== undefined) {
-        // The head already offers 修改接入 for a configured pool, so this state
-        // carries the retry alone: the same control twice reads as two different
-        // actions.
-        body = div('cbcr-empty', null,
-          div('cbcr-emptyTitle', null, t('poolReadFailed')),
-          div('cbcr-emptyHint', null, errorText(t, { code: viewError })),
-          div('cbcr-emptyAction', null,
-            h('button', {
-              type: 'button', className: 'cbcr-btn', disabled: busy,
-              onClick: event => onRetry(event.currentTarget),
-            }, t('retry')),
           ),
         )
       } else if (view === undefined || view.accounts.length === 0) {
@@ -2472,7 +2459,7 @@ window.__ModuleLoader__.load({
           }),
           field('key', t('poolKey'), !keepKey, keepKey ? t('poolKeyKeep') : t('poolKeyHint'), {
             type: 'password',
-            autoComplete: 'off',
+            autoComplete: 'new-password',
             spellCheck: false,
             value: key,
             onChange: event => { setKey(event.target.value); edited() },

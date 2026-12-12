@@ -51,17 +51,6 @@ export class AccountStore {
   constructor(ctx) {
     /** @type {import('@deepseek-ai/cordis').Context} */
     this.ctx = ctx
-    this.key = undefined
-  }
-
-  /**
-   * Resolve the branded record key once, from whichever seam is live.
-   * @returns {unknown} the key.
-   */
-  keyFor() {
-    if (this.key !== undefined) return this.key
-    this.key = recordKeyFor(credentialsOf(this.ctx), RECORD_ID)
-    return this.key
   }
 
   /**
@@ -71,7 +60,7 @@ export class AccountStore {
   async read() {
     const seam = credentialsOf(this.ctx)
     if (seam === undefined) throw noCredentials()
-    return readDocument(await seam.readRecord(this.keyFor()))
+    return readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
   }
 
   /**
@@ -84,7 +73,7 @@ export class AccountStore {
     const seam = credentialsOf(this.ctx)
     if (seam === undefined) throw noCredentials()
     let declined = false
-    const next = await seam.modifyRecord(this.keyFor(), async current => {
+    const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async current => {
       const document = mutate(readDocument(current))
       if (document === undefined) {
         declined = true

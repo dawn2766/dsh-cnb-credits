@@ -396,6 +396,9 @@ test('readPool keeps only a safe origin and a string key', () => {
   assert.deepEqual(
     readPool({ kind: 'grant', payload: { baseUrl: 'https://relay.example.com', key: 'sk-x', extra: 1 } }),
     { baseUrl: 'https://relay.example.com', key: 'sk-x' })
+  assert.deepEqual(
+    readPool({ kind: 'grant', payload: { baseUrl: 'https://relay.example.com/', key: 'sk-x' } }),
+    { baseUrl: 'https://relay.example.com', key: 'sk-x' })
 })
 
 test('normalizePool reduces a pasted API root to the relay origin', () => {
@@ -460,4 +463,3 @@ test('PoolStore.publicState never carries the key', () => {
   assert.deepEqual(state, { baseUrl: 'https://relay.example.com', hasKey: true, configured: true })
   assert.ok(!JSON.stringify(state).includes('sk-secret-value'))
 })
-
