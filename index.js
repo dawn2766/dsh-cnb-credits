@@ -10,9 +10,8 @@
  *
  * The route registers with `auth: 'required'`, so `webServer` runs the
  * Host/Origin fence and browser-session authentication before passing the
- * admitted `peer` into the handler. The handler enforces `owner` privilege on
- * that peer, and falls back to `connection.admit(request)` (failing closed with
- * `503` when absent) if a caller invokes the handler without a peer.
+ * admitted `peer` into the handler. Only that live owner peer may operate on
+ * the stored credentials; the plugin never authenticates a request itself.
  *
  * An account is a CNB organization. CNB meters the allowance per organization,
  * so the slug is the identity the page addresses accounts by. The pool is a
@@ -28,7 +27,6 @@ import { isOrigin } from './src/origins.mjs'
 import { fetchPool, POOL_ERRORS, PoolError, updatePool } from './src/pool-client.mjs'
 import { isConfigured, normalizePool, PoolStore } from './src/pool.mjs'
 import { discoverOrgs, fetchQuota, QuotaError, QUOTA_ERRORS, UPSTREAM_TIMEOUT_MS } from './src/quota.mjs'
-import { credentialsOf } from './src/seam.mjs'
 import { AccountStore } from './src/store.mjs'
 
 export const name = 'dsh-cnb-credits'
@@ -140,82 +138,14 @@ function respond(response, status, body) {
 }
 
 /**
- * The composition's connection service, when this Host has one. Resolved per
- * request: Cordis returns `undefined` from `ctx.get()` until the provider fibre
- * is ACTIVE, and Connection becomes active only after its own async init. A
- * value captured at apply() time is therefore usually `undefined`, which left
- * the route with no admission at all.
- * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
- * @returns {{ admit?: (request: unknown) => { peer?: { principal?: { kind?: string } }, rejection?: number } | undefined } | undefined} the service.
- */
-function connectionOf(ctx) {
-  try {
-    return typeof ctx?.get === 'function' ? ctx.get('connection') : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Admit one request, or answer it.
- *
- * Fails closed. The earlier version treated "no connection service" as "a
- * non-Web Host, so only this machine can reach it"; that premise is false in
- * the shipped composition (the service exists but activates later), and the
- * result was a fully unauthenticated route answering cross-site requests.
- * @param {import('node:http').IncomingMessage} request - incoming request.
- * @param {import('node:http').ServerResponse} response - response to answer with on refusal.
- * @param {{ principal?: { kind?: string } } | undefined} peer - admitted peer supplied by `webServer`.
- * @param {ReturnType<typeof connectionOf>} connection - the connection service, when present.
- * @returns {boolean} whether the request may proceed.
- */
-function admitted(request, response, peer, connection) {
-  if (peer !== undefined && peer !== null) {
-    if (peer?.principal?.kind === 'owner') return true
-    respond(response, 403, { ok: false, error: 'forbidden' })
-    return false
-  }
-  if (typeof connection?.admit !== 'function') {
-    // No fence available: refuse instead of guessing. The page retries once the
-    // Host finished mounting its connection service.
-    respond(response, 503, { ok: false, error: 'admission-unavailable' })
-    return false
-  }
-  let outcome
-  try {
-    outcome = connection.admit(request)
-  } catch {
-    // A composition that cannot answer for this request must not open the
-    // route: fail closed rather than fall through to a weaker check.
-    respond(response, 403, { ok: false, error: 'forbidden' })
-    return false
-  }
-  if (typeof outcome?.rejection === 'number') {
-    const status = outcome.rejection
-    const error = status === 401 ? 'unauthorized' : status === 503 ? 'admission-unavailable' : 'forbidden'
-    respond(response, status, { ok: false, error })
-    return false
-  }
-  if (outcome?.peer?.principal?.kind !== 'owner') {
-    respond(response, 403, { ok: false, error: 'forbidden' })
-    return false
-  }
-  return true
-}
-
-/**
  * Register the route and its operations.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host context.
  * @param {{ base?: string }} config - plugin configuration.
  */
 export function apply(ctx, config) {
   const defaultBase = isOrigin(config?.base) ? config.base.replace(/\/+$/, '') : DEFAULT_BASE
-  // Both stores read the seam on every call, so one that activates after apply()
-  // becomes usable without a restart. `inject` below covers the normal case.
   const store = new AccountStore(ctx)
   const pools = new PoolStore(ctx)
-  /** The "no credential store" warning is said once, not once per request. */
-  let warnedNoCredentials = false
 
   /**
    * Read the pool's live state from the relay, given its stored coordinates.
@@ -534,25 +464,22 @@ export function apply(ctx, config) {
   /**
    * @param {import('node:http').IncomingMessage} request - incoming request.
    * @param {import('node:http').ServerResponse} response - response.
-   * @param {{ principal?: { kind?: string } } | undefined} [peer] - admitted peer.
+   * @param {{ principal: { kind: string }, signal: AbortSignal }} [peer] - admitted DSH PeerScope.
    */
   const handle = async (request, response, peer) => {
-    // Resolve the fence at request time, not at apply() time.
-    if (!admitted(request, response, peer, connectionOf(ctx))) return
+    // DSH 0.4 resolves auth: 'required' before dispatch. Never replace a
+    // missing or disposed peer with another identity from the request.
+    if (peer == null) {
+      respond(response, 503, { ok: false, error: 'admission-unavailable' })
+      return
+    }
+    if (peer.principal?.kind !== 'owner' || peer.signal?.aborted !== false) {
+      respond(response, 403, { ok: false, error: 'forbidden' })
+      return
+    }
     const method = request.method ?? 'GET'
     if (method !== 'GET' && method !== 'POST') {
       respond(response, 405, { ok: false, error: 'method-not-allowed' })
-      return
-    }
-    // Every operation needs the credential store, so refusal happens here rather
-    // than at apply() time: a Host whose provider activates a moment after this
-    // plugin must start working, not stay permanently unusable.
-    if (credentialsOf(ctx) === undefined) {
-      if (!warnedNoCredentials) {
-        warnedNoCredentials = true
-        ctx.logger?.warn?.('[dsh-cnb-credits] no credential store is mounted; accounts cannot be read or saved')
-      }
-      respond(response, 503, { ok: false, error: 'no-credentials' })
       return
     }
     let input

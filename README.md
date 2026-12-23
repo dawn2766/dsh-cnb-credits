@@ -43,15 +43,25 @@ CNB 的 AI 积分有两种读法，插件两个都给，并让它们各自待在
 
 ## 安装
 
-### 从 GitHub 安装（推荐）
+**2.0.0 仅支持 DeepSeek Harness 0.4 系列**（`engines.dsh: ^0.4.0-alpha.1`，已在 `0.4.0-alpha.1` 验证），不支持 0.3。升级不改变插件名、配置项或凭据记录，无需重新填写账号令牌和中转 Key。
+
+### 从 npm 安装（推荐）
+
+在 DSH 的 **插件 → 添加插件** 中填入 npm 包名：
+
+```text
+dsh-cnb-credits
+```
+
+安装后打开 **设置 → CNB 额度**。如果之前从 GitHub 安装且插件管理器提示已安装，请先移除旧插件，再添加新版；不要在额度页删除账号或移除接入。
+
+### 从 GitHub 安装
 
 在 DSH 的 **设置 → 插件** 或插件页中填入仓库地址：
 
 ```text
 https://github.com/dawn2766/dsh-cnb-credits
 ```
-
-安装后，插件列表出现 `dsh-cnb-credits`，设置面板左侧导航多出 **CNB 额度**。
 
 ### 从本地目录安装
 
@@ -179,19 +189,20 @@ records:
 ```bash
 npm test              # 离线单测：额度折算、校验、文档容错、排序、调用链路
 npm run check         # 界面文案与样式：中英词条对齐、词条都有调用点、class 成对、主题 token 齐全
-npm run test:host     # 无浏览器下驱动真实 apply() + 临时凭据副本
-npm run test:live     # 同上，并真实读取账号额度
+npm run test:host     # 离线调用真实 apply()，使用模拟账号与上游响应
+npm run test:dsh      # 在 DSH 会话中测试实际版本判定、元数据、Cordis 生命周期及临时凭据库
+npm run test:live     # 可选：读取本机 CNB 账号记录，向 CNB 请求真实额度
 ```
 
-Host 集成测试使用临时目录中的凭据副本，不碰真实凭据文件。页面测试在没有浏览器的情况下渲染真实页面组件，布局、CSS 与焦点行为不在其覆盖范围内。
+插件直接分发 JavaScript，无需构建。默认测试不读取本机账号；`test:live` 仅把 CNB 账号记录复制到临时目录，写入操作不修改原凭据库。页面测试在没有浏览器的情况下渲染真实页面组件，布局、CSS 与焦点行为不在其覆盖范围内。
 
 ## 边界
 
 - 只读额度：不修改额度、不创建工作区、不触碰模型配置。
 - 额度口径与平台页面一致：按组织各自的计费周期、按根组织累计。
 - 一次最多 24 个账号。整页刷新分 4 路并发读取，最多同时占用 8 条到 CNB 的连接，不会因为打开页面而自己撞上源站的速率限制。
-- 页面通过本机 Host 的 `POST /__dsh-cnb-credits/api` 读取。该路由声明 `auth: 'required'`，由 DSH `webServer` 默认鉴权（Host/Origin 围栏 + 浏览器会话鉴权）后校验 `owner` Peer；未传入 Peer 时回退调用 `connection.admit`，拿不到围栏时直接拒绝（`503`）。读取用 `GET` / `POST`，写入只接受 `POST`。非 2xx 响应会带回稳定错误码（`unknown-operation`、`method-not-allowed`、`bad-json`、`body-too-large`、`no-credentials`），页面据此说清原因，而不是一律归咎于「连不上本机服务」。
-- 凭据库按请求解析：即使凭据服务在本插件之后才激活，页面也能正常读写，不需要重启。
+- 页面通过本机 Host 的 `POST /__dsh-cnb-credits/api` 读取。路由声明 `auth: 'required'`，由 DSH `webServer` 先校验 Host、Origin 与浏览器会话。插件只接受它传入的有效 `owner` 身份，缺少身份返回 `503`，非所有者或已失效的身份返回 `403`，不再自行鉴权。写入只接受 `POST`。
+- 插件依赖 DSH 注入的 `credentials` 服务，按操作读取当前记录，不缓存令牌。DSH 0.4 的 Desktop 和 Web 在凭据库无法激活时会停止启动，应先按启动诊断修复凭据库。
 - API 源只能是 `https:`（回环地址除外），且只来自插件配置，请求方无法指定；已存令牌不会被发往调用方给出的地址。上游请求不跟随重定向（`redirect: 'error'`），令牌不会随 3xx 跳到另一个主机。
 - 调用链路只读当前账号与优先级、并按用户操作改这两项；页面不聚合计数、不伪造额度，也不依据本地数据自动切号。
 

@@ -17,10 +17,7 @@
  */
 
 import { ORIGIN_MAX, isOrigin } from './origins.mjs'
-import { credentialsOf, noCredentials, recordKeyFor } from './seam.mjs'
-
-/** Record id holding the pool coordinates. */
-const RECORD_ID = 'pool'
+import { POOL_KEY, requireCredentials } from './seam.mjs'
 
 /** Longest accepted system key, in characters. */
 const KEY_MAX = 512
@@ -152,9 +149,7 @@ export class PoolStore {
    * @throws {Error} carrying `code: 'no-credentials'` when no seam is mounted.
    */
   async read() {
-    const seam = credentialsOf(this.ctx)
-    if (seam === undefined) throw noCredentials()
-    return readPool(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
+    return readPool(await requireCredentials(this.ctx).readRecord(POOL_KEY))
   }
 
   /**
@@ -171,9 +166,7 @@ export class PoolStore {
    * @throws {Error} carrying `code: 'no-credentials'` when no seam is mounted.
    */
   async update(compute) {
-    const seam = credentialsOf(this.ctx)
-    if (seam === undefined) throw noCredentials()
-    const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async current => {
+    const next = await requireCredentials(this.ctx).modifyRecord(POOL_KEY, async current => {
       const document = compute(readPool(current))
       return { kind: 'grant', payload: { baseUrl: document.baseUrl, key: document.key } }
     })

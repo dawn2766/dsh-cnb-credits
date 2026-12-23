@@ -5,25 +5,44 @@ import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import { once } from 'node:events'
 
-import { apply } from '../index.js'
+import { apply, inject } from '../index.js'
 import { fetchPool, POOL_ERRORS } from '../src/pool-client.mjs'
 import { fetchQuota, QUOTA_ERRORS } from '../src/quota.mjs'
 import { AccountStore } from '../src/store.mjs'
 
-/** An admitted owner peer matching DSH 0.3.0-rc.1 PeerScope. */
-const OWNER_PEER = { principal: { kind: 'owner' } }
+/** The fields the route consumes from the DSH 0.4 PeerScope. */
+const OWNER_PEER = { principal: { kind: 'owner' }, signal: new AbortController().signal }
 
 /** Capture the route registered by the real apply() without opening a socket. */
-function routeFor(document = { kind: 'grant', payload: { base: '', accounts: [] } }, overrides = {}) {
+function mountRoute(credentials) {
   let route
+  const web = {
+    effect(callback) { callback() },
+    webServer: { register(value) { route = value; return () => {} } },
+  }
+  apply({
+    credentials,
+    logger: { warn() {} },
+    inject(names, callback) {
+      assert.deepEqual(names, ['webServer'])
+      callback(web)
+    },
+  }, {})
+  return route
+}
+
+function routeFor(document = { kind: 'grant', payload: { base: '', accounts: [] } }, overrides = {}) {
   let stored = document
   let poolStored = overrides.pool
   let writes = 0
   const credentials = {
-    credentialKey: (scope, id) => `${scope}/${id}`,
-    async readRecord(key) { return String(key).endsWith('/pool') ? poolStored : stored },
+    async readRecord(key) {
+      assert.ok(['dsh-cnb-credits/accounts', 'dsh-cnb-credits/pool'].includes(key))
+      return key === 'dsh-cnb-credits/pool' ? poolStored : stored
+    },
     async modifyRecord(key, callback) {
-      const isPool = String(key).endsWith('/pool')
+      assert.ok(['dsh-cnb-credits/accounts', 'dsh-cnb-credits/pool'].includes(key))
+      const isPool = key === 'dsh-cnb-credits/pool'
       const current = isPool ? poolStored : stored
       const next = await callback(current)
       if (next === undefined) return current
@@ -33,21 +52,7 @@ function routeFor(document = { kind: 'grant', payload: { base: '', accounts: [] 
       return next
     },
   }
-  const web = {
-    logger: { warn() {} },
-    effect(callback) { callback?.() },
-    webServer: { register(value) { route = value; return () => {} } },
-  }
-  const connection = 'connection' in overrides
-    ? overrides.connection
-    : { admit: () => ({ peer: OWNER_PEER }) }
-  const services = { credentials, connection, webServer: web.webServer }
-  const ctx = {
-    get: name => services[name], logger: web.logger,
-    inject(_names, callback) { callback(web) },
-  }
-  apply(ctx, {})
-  return { route, writes: () => writes }
+  return { route: mountRoute(credentials), writes: () => writes }
 }
 
 /** Send one JSON POST request to a captured route handler. */
@@ -90,7 +95,7 @@ test('an oversized route body removes listeners and drains the request', async (
   const request = oversizedRequest()
   Object.assign(request, { method: 'POST', url: '/__dsh-cnb-credits/api', headers: { host: '127.0.0.1' } })
   const reply = response()
-  await route.handler(request, reply)
+  await route.handler(request, reply, OWNER_PEER)
   assert.equal(reply.status, 413)
   assert.equal(JSON.parse(reply.payload).error, 'body-too-large')
   assert.equal(request.resumed, true)
@@ -101,7 +106,6 @@ test('AccountStore declines to rewrite when its mutation returns undefined', asy
   let writes = 0
   const record = { kind: 'grant', payload: { base: '', accounts: [{ org: 'A', token: 'abcdefgh' }] } }
   const seam = {
-    credentialKey: (scope, id) => `${scope}/${id}`,
     readRecord: async () => record,
     modifyRecord: async (_key, callback) => {
       writes += 1
@@ -109,7 +113,7 @@ test('AccountStore declines to rewrite when its mutation returns undefined', asy
       return next === undefined ? record : next
     },
   }
-  const store = new AccountStore({ get: () => seam, logger: { warn() {} } })
+  const store = new AccountStore({ credentials: seam })
   assert.equal(await store.update(() => undefined), undefined)
   assert.equal(writes, 1, 'the seam is called, but no replacement is returned')
   assert.deepEqual(record.payload.accounts, [{ org: 'A', token: 'abcdefgh' }])
@@ -119,7 +123,6 @@ test('a concurrent removal makes a stale edit fail instead of recreating the acc
   let stored = { kind: 'grant', payload: { base: '', accounts: [{ org: 'RaceOrg', token: 'abcdefgh' }] } }
   const waiters = []
   const credentials = {
-    credentialKey: (scope, id) => `${scope}/${id}`,
     readRecord: async () => stored,
     modifyRecord: async (_key, callback) => {
       await new Promise(resolve => waiters.push(resolve))
@@ -128,32 +131,14 @@ test('a concurrent removal makes a stale edit fail instead of recreating the acc
       return next
     },
   }
-  let route
-  const web = {
-    logger: { warn() {} }, effect(callback) { callback?.() },
-    webServer: { register(value) { route = value; return () => {} } },
-  }
-  const services = { credentials, connection: { admit: () => ({ peer: OWNER_PEER }) }, webServer: web.webServer }
-  apply({ get: name => services[name], logger: web.logger, inject(_names, callback) { callback(web) } }, {})
-  const call = async body => {
-    const request = new EventEmitter()
-    Object.assign(request, { method: 'POST', url: '/__dsh-cnb-credits/api', headers: { host: '127.0.0.1' } })
-    const reply = response()
-    const pending = route.handler(request, reply)
-    queueMicrotask(() => {
-      request.emit('data', Buffer.from(JSON.stringify(body)))
-      request.emit('end')
-    })
-    await pending
-    return JSON.parse(reply.payload)
-  }
+  const route = mountRoute(credentials)
   // Save enters the seam first; a concurrent removal deletes the row before
   // that write's callback runs.
-  const saving = call({ op: 'save', replaces: 'RaceOrg', org: 'RaceOrg', token: 'abcdefgh' })
+  const saving = postJson(route, { op: 'save', replaces: 'RaceOrg', org: 'RaceOrg', token: 'abcdefgh' }, OWNER_PEER)
   while (waiters.length === 0) await new Promise(resolve => setImmediate(resolve))
   stored = { kind: 'grant', payload: { base: '', accounts: [] } }
   waiters.shift()()
-  const saved = await saving
+  const { body: saved } = await saving
   assert.equal(saved.ok, false)
   assert.equal(saved.error, 'stale-account')
   assert.deepEqual(stored.payload.accounts, [])
@@ -163,7 +148,6 @@ test('a concurrent duplicate is refused without a credential rewrite', async () 
   let stored = { kind: 'grant', payload: { base: '', accounts: [] } }
   let release
   const seam = {
-    credentialKey: (scope, id) => `${scope}/${id}`,
     readRecord: async () => stored,
     modifyRecord: async (_key, callback) => {
       await new Promise(resolve => { release = resolve })
@@ -173,25 +157,10 @@ test('a concurrent duplicate is refused without a credential rewrite', async () 
       return next
     },
   }
-  let route
-  const web = {
-    logger: { warn() {} }, effect(callback) { callback?.() },
-    webServer: { register(value) { route = value; return () => {} } },
-  }
-  const services = { credentials: seam, connection: { admit: () => ({ peer: OWNER_PEER }) }, webServer: web.webServer }
-  apply({ get: name => services[name], logger: web.logger, inject(_names, callback) { callback(web) } }, {})
-  const request = new EventEmitter()
-  Object.assign(request, { method: 'POST', url: '/__dsh-cnb-credits/api', headers: { host: '127.0.0.1' } })
-  const reply = response()
-  const pending = route.handler(request, reply)
-  queueMicrotask(() => {
-    request.emit('data', Buffer.from(JSON.stringify({ op: 'save', org: 'Other', token: 'abcdefgh' })))
-    request.emit('end')
-  })
+  const pending = postJson(mountRoute(seam), { op: 'save', org: 'Other', token: 'abcdefgh' }, OWNER_PEER)
   while (release === undefined) await new Promise(resolve => setImmediate(resolve))
   release()
-  await pending
-  const body = JSON.parse(reply.payload)
+  const { body } = await pending
   assert.equal(body.ok, false)
   assert.equal(body.error, 'duplicate-org')
   assert.deepEqual(stored.payload.accounts, [{ org: 'Other', token: 'abcdefgh' }])
@@ -201,7 +170,6 @@ test('renaming an account onto an organization created concurrently is refused',
   let stored = { kind: 'grant', payload: { base: '', accounts: [{ org: 'Original', token: 'abcdefgh' }] } }
   let release
   const seam = {
-    credentialKey: (scope, id) => `${scope}/${id}`,
     readRecord: async () => stored,
     modifyRecord: async (_key, callback) => {
       await new Promise(resolve => { release = resolve })
@@ -211,26 +179,12 @@ test('renaming an account onto an organization created concurrently is refused',
       return next
     },
   }
-  let route
-  const web = {
-    logger: { warn() {} }, effect(callback) { callback?.() },
-    webServer: { register(value) { route = value; return () => {} } },
-  }
-  const services = { credentials: seam, connection: { admit: () => ({ peer: OWNER_PEER }) }, webServer: web.webServer }
-  const ctx = { get: name => services[name], logger: web.logger, inject(_names, callback) { callback(web) } }
-  apply(ctx, {})
-  const request = new EventEmitter()
-  Object.assign(request, { method: 'POST', url: '/__dsh-cnb-credits/api', headers: { host: '127.0.0.1' } })
-  const reply = response()
-  const pending = route.handler(request, reply)
-  queueMicrotask(() => {
-    request.emit('data', Buffer.from(JSON.stringify({ op: 'save', replaces: 'Original', org: 'Taken', token: 'abcdefgh' })))
-    request.emit('end')
-  })
+  const pending = postJson(mountRoute(seam), {
+    op: 'save', replaces: 'Original', org: 'Taken', token: 'abcdefgh',
+  }, OWNER_PEER)
   while (release === undefined) await new Promise(resolve => setImmediate(resolve))
   release()
-  await pending
-  assert.equal(JSON.parse(reply.payload).error, 'duplicate-org')
+  assert.equal((await pending).body.error, 'duplicate-org')
   assert.deepEqual(stored.payload.accounts.map(account => account.org), ['Original', 'Taken'])
 })
 
@@ -371,38 +325,37 @@ test('unread HTTP error responses release their real loopback sockets promptly',
   }
 })
 
-test('route admission enforces auth: required, owner peer, connection.admit fallback, and fail-closed 503', async () => {
-  const { route } = routeFor(undefined, { connection: undefined })
+test('DSH 0.4 dispatch requires a live owner peer from webServer', async () => {
+  const { route, writes } = routeFor()
   assert.equal(route.auth, 'required')
-
-  // Owner peer supplied by webServer is admitted without calling connection.admit.
+  assert.equal(route.kind, 'exact')
+  assert.equal(route.path, '/__dsh-cnb-credits/api')
   const ok = await postJson(route, { op: 'read' }, OWNER_PEER)
   assert.equal(ok.status, 200)
   assert.equal(ok.body.ok, true)
 
-  // Non-owner peer is refused with 403.
-  const guest = await postJson(route, { op: 'read' }, { principal: { kind: 'guest' } })
-  assert.equal(guest.status, 403)
-  assert.equal(guest.body.error, 'forbidden')
-
-  // Missing peer and missing connection.admit fails closed with 503.
-  const unguarded = await postJson(route, { op: 'read' })
-  assert.equal(unguarded.status, 503)
-  assert.equal(unguarded.body.error, 'admission-unavailable')
-
-  // Fallback to connection.admit handles rejections, non-owner peers, and throws.
-  for (const [admit, expectedStatus, expectedError] of [
-    [() => ({ peer: OWNER_PEER }), 200, undefined],
-    [() => ({ peer: { principal: { kind: 'viewer' } } }), 403, 'forbidden'],
-    [() => ({ rejection: 401 }), 401, 'unauthorized'],
-    [() => ({ rejection: 403 }), 403, 'forbidden'],
-    [() => ({ rejection: 503 }), 503, 'admission-unavailable'],
-    [() => { throw new Error('boom') }, 403, 'forbidden'],
+  for (const [peer, status, error] of [
+    [undefined, 503, 'admission-unavailable'],
+    [{ ...OWNER_PEER, principal: { kind: 'guest' } }, 403, 'forbidden'],
+    [{ ...OWNER_PEER, signal: AbortSignal.abort() }, 403, 'forbidden'],
+    [{ principal: OWNER_PEER.principal }, 403, 'forbidden'],
   ]) {
-    const { route: fallback } = routeFor(undefined, { connection: { admit } })
-    const result = await postJson(fallback, { op: 'read' })
-    assert.equal(result.status, expectedStatus)
-    if (expectedError !== undefined) assert.equal(result.body.error, expectedError)
+    const result = await postJson(route, { op: 'save', org: 'TestOrg', token: 'abcdefgh' }, peer)
+    assert.equal(result.status, status)
+    assert.equal(result.body.error, error)
+  }
+  assert.equal(writes(), 0)
+})
+
+test('the injected credential service is required for both record types', async () => {
+  assert.deepEqual(inject, ['credentials'])
+  for (const service of [undefined, { readRecord() {} }, { modifyRecord() {} }]) {
+    const route = mountRoute(service)
+    for (const op of ['read', 'pool']) {
+      const result = await postJson(route, { op }, OWNER_PEER)
+      assert.equal(result.status, 503)
+      assert.equal(result.body.error, 'no-credentials')
+    }
   }
 })
 

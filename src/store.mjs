@@ -15,10 +15,7 @@
 
 import { publicAccount, readAccountList } from './accounts.mjs'
 import { isOrigin } from './origins.mjs'
-import { credentialsOf, noCredentials, recordKeyFor } from './seam.mjs'
-
-/** Record id holding the account document. */
-const RECORD_ID = 'accounts'
+import { ACCOUNT_KEY, requireCredentials } from './seam.mjs'
 
 /**
  * Read the document out of a stored record, tolerating anything malformed.
@@ -58,9 +55,7 @@ export class AccountStore {
    * @throws {Error} carrying `code: 'no-credentials'` when no seam is mounted.
    */
   async read() {
-    const seam = credentialsOf(this.ctx)
-    if (seam === undefined) throw noCredentials()
-    return readDocument(await seam.readRecord(recordKeyFor(seam, RECORD_ID)))
+    return readDocument(await requireCredentials(this.ctx).readRecord(ACCOUNT_KEY))
   }
 
   /**
@@ -70,10 +65,8 @@ export class AccountStore {
    * @throws {Error} carrying `code: 'no-credentials'` when no seam is mounted.
    */
   async update(mutate) {
-    const seam = credentialsOf(this.ctx)
-    if (seam === undefined) throw noCredentials()
     let declined = false
-    const next = await seam.modifyRecord(recordKeyFor(seam, RECORD_ID), async current => {
+    const next = await requireCredentials(this.ctx).modifyRecord(ACCOUNT_KEY, async current => {
       const document = mutate(readDocument(current))
       if (document === undefined) {
         declined = true

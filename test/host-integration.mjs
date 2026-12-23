@@ -1,19 +1,13 @@
 /**
- * Host-level integration harness: drives the real plugin `apply()` against a
- * minimal Cordis-shaped context whose credential store is the real
- * `$DSH_HOME/.credentials.yaml`, then calls the registered route handler with
- * synthetic HTTP objects.
- *
- * This exercises the production path end to end — route admission, operation
- * dispatch, document read/write, and the live CNB quota read — without a
- * browser session. It writes to a temporary copy of the credential file, never
- * the live one.
+ * Drive apply() and its route with the DSH 0.4 credentials and PeerScope
+ * contracts. Offline by default: synthetic accounts, no network, no profile
+ * reads. Only --live uses the local CNB accounts and calls their API.
  *
  * Usage:
- *   node test/host-integration.mjs --credentials <file> [--live] [--json]
+ *   node test/host-integration.mjs [--credentials <file>] [--live] [--json]
  */
 
-import { readFileSync, writeFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -118,12 +112,10 @@ class FileCredentials {
 
 /** Minimal Context stand-in carrying only what the plugin actually uses. */
 function makeContext(credentials) {
-  const services = { credentials }
+  const services = { credentials, webServer: makeWebServer() }
   const effects = []
   const warnings = []
-  /** A child context exposing the same services as properties, like the real one. */
-  const child = () => ({
-    get: name => services[name],
+  const context = {
     logger: { warn: message => warnings.push(String(message)) },
     effect(callback) {
       effects.push(callback())
@@ -133,20 +125,6 @@ function makeContext(credentials) {
         if (services[name] === undefined) return
       }
       callback(context)
-    },
-    ...services,
-  })
-  const context = {
-    get: name => services[name],
-    logger: { warn: message => warnings.push(String(message)) },
-    effect(callback) {
-      effects.push(callback())
-    },
-    inject(names, callback) {
-      for (const name of names) {
-        if (services[name] === undefined) return
-      }
-      callback(child())
     },
     get credentials() { return services.credentials },
     get webServer() { return services.webServer },
@@ -176,7 +154,6 @@ function makeExchange(body, method = 'POST') {
   const request = {
     method,
     url: '/__dsh-cnb-credits/api',
-    // A loopback Host, so the stand-in `connection` fence admits the request.
     headers: { host: '127.0.0.1:14066' },
     on(event, handler) {
       if (event === 'data') for (const chunk of chunks) handler(chunk)
@@ -205,56 +182,43 @@ function makeExchange(body, method = 'POST') {
   return { request, response }
 }
 
-/**
- * The credential document to copy from: `--credentials`, else `$DSH_HOME`'s,
- * else the Desktop default.
- * @returns {string} the path to read.
- */
-function credentialsPath() {
-  const explicit = parseArgs(process.argv.slice(2)).credentials
-  if (explicit !== undefined) return explicit
-  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-  return join(home, '.credentials.yaml')
+const args = parseArgs(process.argv.slice(2))
+const OWNER_PEER = { principal: { kind: 'owner' }, signal: new AbortController().signal }
+const accountKey = 'dsh-cnb-credits/accounts'
+
+/** Never copy unrelated grants, relay keys or environment references. */
+function seedAccounts() {
+  if (!args.live && args.credentials === undefined) {
+    return { kind: 'grant', payload: { base: '', accounts: [
+      { org: 'SampleA', token: 'fixture-a-not-a-real-token' },
+      { org: 'SampleB', token: 'fixture-b-not-a-real-token' },
+    ] } }
+  }
+  const path = args.credentials ?? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), '.credentials.yaml')
+  const record = parseYaml(readFileSync(path, 'utf8')).records?.[accountKey]
+  if (!record?.payload?.accounts?.length) throw new Error('expected at least one CNB account in the fixture')
+  return record
 }
 
-const args = { ...parseArgs(process.argv.slice(2)), credentials: credentialsPath() }
-if (!existsSync(args.credentials)) {
-  console.error(`no credential document at ${args.credentials}`)
-  console.error('usage: host-integration.mjs [--credentials <file>] [--live] [--json]')
-  process.exit(2)
-}
-
+const originalFetch = globalThis.fetch
 const workdir = mkdtempSync(join(tmpdir(), 'cbcr-harness-'))
 const sandbox = join(workdir, 'credentials.yaml')
 
 try {
-  writeFileSync(sandbox, readFileSync(args.credentials, 'utf8'), 'utf8')
-
   const credentials = new FileCredentials(sandbox)
-  // The pool steps below start from "no call chain configured" and then write
-  // one. A live credential document may already hold a pool, so the sandbox
-  // drops that one record first: the other records (the accounts, which every
-  // step reads) are copied through untouched.
-  {
-    const document = credentials.read()
-    if (document.records !== undefined && document.records['dsh-cnb-credits/pool'] !== undefined) {
-      delete document.records['dsh-cnb-credits/pool']
-      credentials.write(document)
+  credentials.write({ records: { [accountKey]: seedAccounts() } })
+  globalThis.fetch = async (url, init) => {
+    const { pathname } = new URL(url)
+    // Even live runs only exercise the relay against a simulated failure.
+    if (pathname.startsWith('/pool/')) throw new Error('offline relay fixture')
+    if (args.live) return originalFetch(url, init)
+    if (pathname.endsWith('/-/charge/quota')) {
+      return Response.json({ credit_in_milli: { total: 10000 } })
     }
+    if (pathname.endsWith('/-/charge/volume')) return Response.json({ credit_in_milli: 1500 })
+    throw new Error('unexpected offline request')
   }
-  const { context, services, warnings } = makeContext(credentials)
-  services.webServer = makeWebServer()
-  // The route declares `auth: 'required'` and falls back to `connection.admit`
-  // when called without a `peer`. Dropping the service must yield 503, not 200.
-  services.connection = {
-    admit(request) {
-      const host = String(request.headers?.host ?? '').replace(/:\d+$/, '')
-      const origin = request.headers?.origin
-      if (host !== '127.0.0.1' && host !== 'localhost') return { rejection: 403 }
-      if (origin !== undefined && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(String(origin))) return { rejection: 403 }
-      return { peer: { principal: { kind: 'owner' } } }
-    },
-  }
+  const { context, services, warnings, effects } = makeContext(credentials)
 
   const { apply } = await import('../index.js')
   apply(context, {})
@@ -263,7 +227,7 @@ try {
   if (route === undefined) throw new Error('the plugin registered no route')
   if (route.auth !== 'required') throw new Error(`route registered with auth=${String(route.auth)}, not required`)
   /** @param {Record<string, unknown>} body - request body. */
-  const call = async (body, peer) => {
+  const call = async (body, peer = OWNER_PEER) => {
     const { request, response } = makeExchange(body)
     await route.handler(request, response, peer)
     return { status: response.status, body: JSON.parse(response.payload || '{}') }
@@ -278,11 +242,14 @@ try {
   if (first.status !== 200 || first.body.ok !== true) throw new Error(`read failed: ${JSON.stringify(first)}`)
   report.accounts = first.body.accounts
   const leaked = JSON.stringify(first.body).match(/[A-Za-z0-9_-]{24,}/g) ?? []
-  if (leaked.length > 0) throw new Error(`read leaked a long secret-like string: ${leaked.join(', ')}`)
+  if (leaked.length > 0) throw new Error('read leaked a long secret-like string')
   if (!first.body.accounts.every(account => account.hasToken === true)) {
     throw new Error('a seeded account reports no token')
   }
-  step('one read returns both seeded accounts, redacted', first.body.accounts.map(a => a.org))
+  if (!args.live && (!first.body.results.length || first.body.results.some(r => r.snapshot?.credits.remaining !== 8.5))) {
+    throw new Error('the offline quota fixture did not reach the route')
+  }
+  step('one read returns the seeded accounts, redacted', first.body.accounts.map(a => a.org))
 
   // 2. An unknown operation is refused.
   const unknown = await call({ op: 'nope' })
@@ -328,31 +295,17 @@ try {
   }
   step('editing an unknown account is refused', staleEdit.body.error)
 
-  // 7. Security: the route must fail closed when the Host/Origin fence is absent,
-  //    must refuse a mutating GET, and must not let a request choose where a
-  //    stored token is sent.
+  // 7. Only a peer admitted by webServer may reach an operation.
   {
-    const saved = services.connection
-    delete services.connection
-    try {
-      const unguarded = await call({ op: 'read' })
-      if (unguarded.status !== 503 || unguarded.body.error !== 'admission-unavailable') {
-        throw new Error(`route without the fence answered ${JSON.stringify(unguarded)}`)
-      }
-      step('without the Host/Origin fence the route fails closed', `${unguarded.status}/${unguarded.body.error}`)
-
-      const nonOwner = await call({ op: 'read' }, { principal: { kind: 'guest' } })
-      if (nonOwner.status !== 403 || nonOwner.body.error !== 'forbidden') {
-        throw new Error(`route admitted a non-owner peer: ${JSON.stringify(nonOwner)}`)
-      }
-      const ownerPeer = await call({ op: 'read' }, { principal: { kind: 'owner' } })
-      if (ownerPeer.status !== 200 || ownerPeer.body.ok !== true) {
-        throw new Error(`route refused an owner peer: ${JSON.stringify(ownerPeer)}`)
-      }
-      step('owner peer is admitted and non-owner peer is refused', 'owner=200, guest=403')
-    } finally {
-      services.connection = saved
+    const unguarded = await call({ op: 'read' }, null)
+    if (unguarded.status !== 503 || unguarded.body.error !== 'admission-unavailable') {
+      throw new Error('route did not refuse an absent peer')
     }
+    const nonOwner = await call({ op: 'read' }, { ...OWNER_PEER, principal: { kind: 'guest' } })
+    if (nonOwner.status !== 403 || nonOwner.body.error !== 'forbidden') {
+      throw new Error('route did not refuse a non-owner peer')
+    }
+    step('webServer must supply an owner peer', 'missing=503, guest=403, owner=200')
   }
 
   {
@@ -362,7 +315,7 @@ try {
     const victim = first.body.accounts[0].org
     const { request, response } = makeExchange({ op: 'read' }, 'GET')
     request.url = `/__dsh-cnb-credits/api?op=remove&org=${victim}`
-    await route.handler(request, response)
+    await route.handler(request, response, OWNER_PEER)
     if (response.status !== 405) {
       throw new Error(`a mutating GET answered ${response.status}`)
     }
@@ -485,8 +438,7 @@ try {
     step('a single-account read returns one result and the whole list', single.body.results[0].org)
   }
 
-  // 13. The call-chain record: separate from the account document, encrypted the
-  //     same way, and never exposing the system key to the page.
+  // 13. The call-chain record is separate and never exposes the key to the page.
   const poolEmpty = await call({ op: 'pool', action: 'read' })
   if (poolEmpty.body.ok !== true) throw new Error(`pool read failed: ${JSON.stringify(poolEmpty.body)}`)
   if (poolEmpty.body.configured !== false) {
@@ -581,16 +533,13 @@ try {
   // is exactly how the page is instructed not to express a write.
   const poolGet = makeExchange({ op: 'pool', action: 'forget' }, 'GET')
   poolGet.request.url = '/__dsh-cnb-credits/api?op=pool&action=forget'
-  await route.handler(poolGet.request, poolGet.response)
+  await route.handler(poolGet.request, poolGet.response, OWNER_PEER)
   if (poolGet.response.status !== 405) {
     throw new Error(`a mutating pool GET returned ${poolGet.response.status}`)
   }
   step('a mutating pool GET is refused', String(poolGet.response.status))
 
-  // The credential seam is resolved per request, not captured at apply() time.
-  // A composition whose provider activates after this plugin must start working
-  // rather than answer "no credential store" forever — the failure this proves is
-  // one that only appears in a real Host's startup order.
+  // A provider lost during reload must not leave a cached service behind.
   {
     const live = services.credentials
     services.credentials = undefined
@@ -618,7 +567,7 @@ try {
       if (event === 'end') handler()
       return this
     }
-    await route.handler(junk.request, junk.response)
+    await route.handler(junk.request, junk.response, OWNER_PEER)
     const parsed = JSON.parse(junk.response.payload || '{}')
     if (junk.response.status !== 400 || parsed.error !== 'bad-json') {
       throw new Error(`a non-JSON body answered ${junk.response.status} ${parsed.error}`)
@@ -626,9 +575,13 @@ try {
     step('a non-JSON body is refused as a bad request', `${junk.response.status} ${parsed.error}`)
   }
 
+  for (const dispose of effects.reverse()) await dispose()
+  if (services.webServer.routes.size !== 0) throw new Error('route survived plugin disposal')
+  step('unloading the plugin releases the route', 'disposed')
   report.warnings = warnings
   if (args.json) console.log(JSON.stringify(report, null, 2))
   else console.log(`harness ok: ${report.steps.length} steps, ${warnings.length} warnings`)
 } finally {
+  globalThis.fetch = originalFetch
   rmSync(workdir, { recursive: true, force: true })
 }
